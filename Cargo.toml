@@ -2,6 +2,9 @@
 name = "img-prompt"
 version = "0.1.0"
 edition = "2024"
+description = "A local HTTP API that enhances image-generation prompts using Apple Foundation Models."
+license = "MIT"
+repository = "https://github.com/sroach/img-prompt"
 build = "build.rs"
 
 [dependencies]
@@ -9,3 +12,7 @@ axum = "0.8"
 foundation-models = { version = "0.12", features = ["macos_26_0", "async"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+
+[profile.release]
+lto = "thin"
+strip = true
