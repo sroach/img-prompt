@@ -213,6 +213,7 @@ dependencies = [
  "foundation-models",
  "serde",
  "tokio",
+ "tower",
 ]
 
 [[package]]
