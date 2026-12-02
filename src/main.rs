@@ -9,10 +9,12 @@ use foundation_models::{
     FMError, LanguageModelSession, SystemLanguageModel, async_api::AsyncSession,
 };
 use serde::{Deserialize, Serialize};
-use std::{error::Error, net::SocketAddr};
+use std::{error::Error, net::SocketAddr, time::Duration};
 
 const MAX_PROMPT_CHARS: usize = 8_000;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const GENERATION_TIMEOUT_SECS: u64 = 60;
+const GENERATION_TIMEOUT: Duration = Duration::from_secs(GENERATION_TIMEOUT_SECS);
 
 #[derive(Debug, Deserialize)]
 struct EnhanceRequest {
@@ -38,6 +40,7 @@ enum ModelError {
     Unavailable(String),
     GuardrailViolation,
     Generation(String),
+    Timeout,
 }
 
 #[tokio::main]
@@ -89,7 +92,30 @@ fn parse_port_argument() -> Result<Option<u16>, Box<dyn Error>> {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = tokio::signal::ctrl_c();
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                let _ = signal.recv().await;
+            }
+            Err(error) => {
+                eprintln!("WARN could not install SIGTERM handler: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+
+    eprintln!("Shutdown signal received, draining connections");
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -136,6 +162,18 @@ async fn enhance(request: Result<Json<EnhanceRequest>, JsonRejection>) -> impl I
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(ErrorResponse {
                     error: "Apple Foundation Models declined this prompt under its safety guardrails. Please revise the prompt and try again.".to_owned(),
+                }),
+            )
+                .into_response()
+        }
+        Err(ModelError::Timeout) => {
+            eprintln!("WARN /enhance: generation timed out after {GENERATION_TIMEOUT_SECS}s");
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ErrorResponse {
+                    error: format!(
+                        "The on-device model did not respond within {GENERATION_TIMEOUT_SECS} seconds. Please try again."
+                    ),
                 }),
             )
                 .into_response()
@@ -189,23 +227,27 @@ async fn enhance_prompt(request: EnhanceRequest) -> Result<String, ModelError> {
         ModelError::Generation("Could not start an Apple Foundation Models session.".to_owned())
     })?;
 
-    let response = AsyncSession::new(&session)
-        .respond(request.prompt.as_str())
-        .map_err(|error| {
-            eprintln!("ERROR Foundation Models response preparation failed: {error:?}");
-            ModelError::Generation("Could not prepare the prompt for the model.".to_owned())
-        })?
-        .await
-        .map_err(|error| {
-            if is_guardrail_violation(&error) {
-                eprintln!("WARN Foundation Models safety guardrails were triggered");
-                return ModelError::GuardrailViolation;
-            }
-            eprintln!("ERROR Foundation Models generation failed: {error:?}");
-            ModelError::Generation(
-                "The on-device model could not generate an enhanced prompt.".to_owned(),
-            )
-        })?;
+    let response = tokio::time::timeout(GENERATION_TIMEOUT, async {
+        AsyncSession::new(&session)
+            .respond(request.prompt.as_str())
+            .map_err(|error| {
+                eprintln!("ERROR Foundation Models response preparation failed: {error:?}");
+                ModelError::Generation("Could not prepare the prompt for the model.".to_owned())
+            })?
+            .await
+            .map_err(|error| {
+                if is_guardrail_violation(&error) {
+                    eprintln!("WARN Foundation Models safety guardrails were triggered");
+                    return ModelError::GuardrailViolation;
+                }
+                eprintln!("ERROR Foundation Models generation failed: {error:?}");
+                ModelError::Generation(
+                    "The on-device model could not generate an enhanced prompt.".to_owned(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ModelError::Timeout)??;
 
     let enhanced_prompt = response.content;
     if enhanced_prompt.trim().is_empty() {
